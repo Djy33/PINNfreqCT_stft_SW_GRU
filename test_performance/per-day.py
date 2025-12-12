@@ -13,24 +13,23 @@ from bokeh.plotting import figure, save, output_file
 from bokeh.layouts import column, row
 from bokeh import palettes
 
-# --- 0. 环境与路径设置 ---
-SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-PROJECT_ROOT = os.path.dirname(SCRIPT_DIR)
-sys.path.append(PROJECT_ROOT)
-
-print(f"脚本位置: {SCRIPT_DIR}")
-print(f"项目根目录: {PROJECT_ROOT}")
 
 try:
     from model.PINNfreqCT import temporal_contrastive_loss, contextual_contrastive_loss
     from TFdata import compute_stft
-    from miscFun import figure_settings
+    from miscFun import figure_settings, save_svg_and_pdf, set_global_determinism
 
     print("成功导入依赖库。")
 except ImportError as e:
     print(f"导入错误: {e}")
     sys.exit(1)
-
+def add_noise(data, noise_level):
+    """
+    在已归一化的数据上添加高斯白噪声
+    """
+    if noise_level == 0: return data
+    noise = np.random.normal(loc=0.0, scale=noise_level, size=data.shape)
+    return data + noise
 
 # --- 1. 全局配置 ---
 def set_global_seeds(seed=42):
@@ -42,12 +41,11 @@ def set_global_seeds(seed=42):
 
 set_global_seeds(42)
 
-DATA_DIR = os.path.join(SCRIPT_DIR, 'data')
-FIG_DIR = os.path.join(SCRIPT_DIR, 'fig')
-MODEL_LOAD_DIR = os.path.join(PROJECT_ROOT, 'saved', 'model')  # 原模型路径
-MODEL_SAVE_DIR = os.path.join(SCRIPT_DIR, 'model')  # 新模型保存路径
-os.makedirs(FIG_DIR, exist_ok=True)
-os.makedirs(MODEL_SAVE_DIR, exist_ok=True)
+DATA_DIR = r"E:\Desktop\PINNfreqCT_stft_SW_GRU\test_performance\data"
+MODEL_LOAD_DIR = r"E:\Desktop\PINNfreqCT_stft_SW_GRU\test_performance\model"
+# MODEL_LOAD_DIR = os.path.join(MODEL_PATH, 'saved', 'model')  # 预训练模型路径
+MODEL_SAVE_DIR = r"E:\Desktop\PINNfreqCT_stft_SW_GRU\test_performance\model"  # 微调模型保存路径
+FIG_DIR = (r"E:\Desktop\PINNfreqCT_stft_SW_GRU\test_performance\fig")
 
 FILES = {
     'TRAIN': {'bioz': os.path.join(DATA_DIR, 'sub1_day1_bioz.csv'), 'bp': os.path.join(DATA_DIR, 'sub1_day1_BP.csv')},
@@ -59,7 +57,7 @@ FILES = {
 
 RAW_FS = 1250
 # 注意：TARGET_T 将在加载模型后自动更新
-EPOCHS = 500  # 微调轮数不需要太多
+EPOCHS = 100  # 微调轮数不需要太多
 BATCH_SIZE = 16  # 小数据用小 Batch
 LR_FINETUNE = 1e-4  # 微调使用更小的学习率
 
@@ -82,8 +80,8 @@ def get_model_input_shape(model_path):
         return 34, 18
 
 
-# 获取 saved/model/PINNfreq.h5 的维度
-TARGET_T, TARGET_F = get_model_input_shape(os.path.join(MODEL_LOAD_DIR, "PINNfreq.h5"))
+# 获取 saved/model/PINNfreqCT.h5 的维度
+TARGET_T, TARGET_F = get_model_input_shape(os.path.join(MODEL_LOAD_DIR, "PINNfreqCT.h5"))
 
 
 # --- 3. 数据处理流水线 ---
@@ -207,12 +205,16 @@ class DataPipeline:
         u3 = self.scaler_feat[2].transform(df[['u3']])
         y = self.scaler_out.transform(df[['sys']])
 
-        return [
-            tf.convert_to_tensor(X_comb, dtype=tf.float32),
-            tf.convert_to_tensor(u1, dtype=tf.float32),
-            tf.convert_to_tensor(u2, dtype=tf.float32),
-            tf.convert_to_tensor(u3, dtype=tf.float32)
-        ], tf.convert_to_tensor(y, dtype=tf.float32)
+        # 不要在这里过早合并，返回字典，evaluate/train 根据模型需求去取
+        data_dict = {
+            'beat_time': tf.convert_to_tensor(beats_sc, dtype=tf.float32),  # (N, T)
+            'stft_freq': tf.convert_to_tensor(stft_sc, dtype=tf.float32),  # (N, T, F)
+            'u1': tf.convert_to_tensor(u1, dtype=tf.float32),
+            'u2': tf.convert_to_tensor(u2, dtype=tf.float32),
+            'u3': tf.convert_to_tensor(u3, dtype=tf.float32)
+        }
+
+        return data_dict, tf.convert_to_tensor(y, dtype=tf.float32)
 
 pipeline = DataPipeline()
 
@@ -226,20 +228,54 @@ pipeline.fit_scalers(df_train)
 train_in, train_y = pipeline.transform(df_train)
 test1_in, test1_y = pipeline.transform(df_test1)
 test2_in, test2_y = pipeline.transform(df_test2)
+
+
+# --- 辅助函数：根据模型类型组装输入 ---
+def prepare_model_inputs(data_dict, model_type='PINN'):
+    """
+    根据模型类型组装输入列表
+    PINN: [Beat(N,T,1), u1, u2, u3]
+    PINNfreqCT: [Combined(N,T,1+F), Combined(N,T,1+F), u1, u2, u3]
+    """
+    beat = data_dict['beat_time']  # (N, T)
+    stft = data_dict['stft_freq']  # (N, T, F)
+    u1, u2, u3 = data_dict['u1'], data_dict['u2'], data_dict['u3']
+
+    # 扩展 beat 维度 (N, T) -> (N, T, 1)
+    beat_expanded = tf.expand_dims(beat, axis=-1)
+
+    if model_type == 'PINN':
+        # PINN 只吃时域信号
+        return [beat_expanded, u1, u2, u3]
+
+    elif model_type == 'PINNfreqCT':
+        # PINNfreqCT 吃 (时域 + 频域) 的拼接
+        # combined shape: (N, T, 1 + F)
+        combined = tf.concat([beat_expanded, stft], axis=2)
+
+        # 训练/推理时如果是 Contrastive 结构，通常需要两个 View
+        # 这里我们将同一个数据作为 Weak 和 Strong View 传入 (Deterministic Inference)
+        return [combined, combined, u1, u2, u3]
+
+    else:
+        raise ValueError(f"Unknown model type: {model_type}")
+
+
 # --- 4. 迁移学习流程 ---
 def run_finetuning():
     # ==========================
     # 微调 PINNfreq
     # ==========================
-    print("\n>>> 加载并微调 PINNfreq (含物理约束)...")
-    model_pinn = tf.keras.models.load_model(os.path.join(MODEL_LOAD_DIR, "PINNfreq.h5"))
+    print("\n>>> 加载并微调 PINN...")
+    model_pinn = tf.keras.models.load_model(os.path.join(MODEL_LOAD_DIR, "PINN.h5"))
     optimizer_pinn = tf.keras.optimizers.Adam(LR_FINETUNE)
-
+    # 准备 PINN 数据
+    inputs_pinn = prepare_model_inputs(train_in, 'PINN')
     # train_in 是个 list，直接传会被打包报错。转为 tuple 则会被视为多个独立的输入。
     ds_pinn = tf.data.Dataset.from_tensor_slices((
-        tuple(train_in),  # <--- 关键修改：变成元组 (beat, u1, u2, u3)
+        tuple(inputs_pinn),  # <--- 关键修改：变成元组 (beat, u1, u2, u3)
         train_y
-    )).shuffle(100).batch(BATCH_SIZE)
+    )).shuffle(100).batch(BATCH_SIZE, drop_remainder=True)
 
     for epoch in range(EPOCHS):
         total_loss = 0
@@ -262,32 +298,33 @@ def run_finetuning():
                 # 1. MSE Loss
                 loss_mse = K.mean(K.square(y_pred - target))
 
-                # 2. Physics Loss
-                dy_du1 = tape.gradient(y_pred, inp_f1)
-                dy_du2 = tape.gradient(y_pred, inp_f2)
-                dy_du3 = tape.gradient(y_pred, inp_f3)
-
-                if tf.shape(y_pred)[0] > 1:
-                    pred_next = (y_pred[:-1]
-                                 + dy_du1[:-1] * (inp_f1[1:] - inp_f1[:-1])
-                                 + dy_du2[:-1] * (inp_f2[1:] - inp_f2[:-1])
-                                 + dy_du3[:-1] * (inp_f3[1:] - inp_f3[:-1]))
-                    loss_phy = K.mean(K.square(pred_next - y_pred[1:]))
-                else:
-                    loss_phy = 0.0
+                # # 2. Physics Loss
+                # dy_du1 = tape.gradient(y_pred, inp_f1)
+                # dy_du2 = tape.gradient(y_pred, inp_f2)
+                # dy_du3 = tape.gradient(y_pred, inp_f3)
+                #
+                # if tf.shape(y_pred)[0] > 1:
+                #     pred_next = (y_pred[:-1]
+                #                  + dy_du1[:-1] * (inp_f1[1:] - inp_f1[:-1])
+                #                  + dy_du2[:-1] * (inp_f2[1:] - inp_f2[:-1])
+                #                  + dy_du3[:-1] * (inp_f3[1:] - inp_f3[:-1]))
+                #     loss_phy = K.mean(K.square(pred_next - y_pred[1:]))
+                # else:
+                #     loss_phy = 0.0
 
                 # 总 Loss
-                loss = loss_mse + loss_phy
+                # loss = loss_mse + loss_phy
+                loss = loss_mse
 
-            grads = tape.gradient(loss, model_pinn.trainable_weights)
+            grads = tape.gradient(loss_mse, model_pinn.trainable_weights)
             optimizer_pinn.apply_gradients(zip(grads, model_pinn.trainable_weights))
             total_loss += loss
             steps += 1
 
-        if (epoch + 1) % 10 == 0:
-            print(f"  PINNfreq Epoch {epoch + 1} Loss: {total_loss / steps:.4f}")
+        if (epoch + 1) % 50 == 0:
+            print(f"  PINN Epoch {epoch + 1} Loss: {total_loss / steps:.4f}")
 
-    model_pinn.save(os.path.join(MODEL_SAVE_DIR, "PINNfreq_finetuned.h5"))
+    model_pinn.save(os.path.join(MODEL_SAVE_DIR, "PINN_finetuned.h5"))
 
     # ==========================
     # 微调 PINNfreqCT
@@ -303,12 +340,13 @@ def run_finetuning():
         sys.exit("PINNfreqCT 模型加载失败")
 
     optimizer_ct = tf.keras.optimizers.Adam(LR_FINETUNE)
-
+    # 准备 CT 数据
+    inputs_ct = prepare_model_inputs(train_in, 'PINNfreqCT')
     # 构造数据 (Beat_W = Beat_S)
     ds_ct = tf.data.Dataset.from_tensor_slices((
-        (train_in[0], train_in[0], train_in[1], train_in[2], train_in[3]),
+        tuple(inputs_ct),
         train_y
-    )).batch(BATCH_SIZE)
+    )).batch(BATCH_SIZE, drop_remainder=True)
 
     print("开始 PINNfreqCT 微调循环...")
     for epoch in range(EPOCHS):
@@ -319,181 +357,207 @@ def run_finetuning():
                 # inputs: [beat_w, beat_s, u1, u2, u3]
                 outs = model_ct(list(inputs), training=True)
                 y_nn_w = outs[0]
-                Z_w, Z_s = outs[2], outs[3]
-                C_w, C_s = outs[4], outs[5]
+                # Z_w, Z_s = outs[2], outs[3]
+                # C_w, C_s = outs[4], outs[5]
 
                 l_mse = K.mean(K.square(y_nn_w - target))
-                l_tc = temporal_contrastive_loss(Z_w, Z_s)
-                l_cc = contextual_contrastive_loss(C_w, C_s)
+                # l_tc = temporal_contrastive_loss(Z_w, Z_s,C_w, C_s)
+                # l_cc = contextual_contrastive_loss(C_w, C_s)
+                #
+                # b_u1 = inputs[2]
+                # b_u2 = inputs[3]
+                # b_u3 = inputs[4]
+                # # 3. 物理 Loss (基于 Weak View 的预测)
+                # dy_du1 = tape.gradient(y_nn_w, b_u1)
+                # dy_du2 = tape.gradient(y_nn_w, b_u2)
+                # dy_du3 = tape.gradient(y_nn_w, b_u3)
+                #
+                # if tf.shape(y_nn_w)[0] > 1:
+                #     pred_next = (y_nn_w[:-1]
+                #                  + dy_du1[:-1] * (b_u1[1:] - b_u1[:-1])
+                #                  + dy_du2[:-1] * (b_u2[1:] - b_u2[:-1])
+                #                  + dy_du3[:-1] * (b_u3[1:] - b_u3[:-1]))
+                #     loss_phy = K.mean(K.square(pred_next - y_nn_w[1:]))
+                # else:
+                #     loss_phy = 0.0
 
-                # 物理损失 (简化: 仅当 batch > 1)
-                if tf.shape(y_nn_w)[0] > 1:
-                    # 简单的差分约束
-                    loss_phy = K.mean(K.square((y_nn_w[1:] - y_nn_w[:-1]))) * 0.1
-                else:
-                    loss_phy = 0.0
+                # loss = l_mse + l_tc +  l_cc + loss_phy
+                loss = l_mse
 
-                loss = l_mse + 0.5 * l_tc + 0.5 * l_cc + loss_phy
-
-            grads = tape.gradient(loss, model_ct.trainable_weights)
+            grads = tape.gradient(l_mse, model_ct.trainable_weights)
             optimizer_ct.apply_gradients(zip(grads, model_ct.trainable_weights))
             total_loss += loss
             steps += 1
 
-        if (epoch + 1) % 20 == 0:
-            print(f"  Epoch {epoch + 1} Loss: {total_loss / steps:.4f}")
+        if (epoch + 1) % 50 == 0:
+            print(f"  PINNfreqCT Epoch {epoch + 1} Loss: {total_loss / steps:.4f}")
 
     model_ct.save(os.path.join(MODEL_SAVE_DIR, "PINNfreqCT_finetuned.h5"))
 
 # ==========================
 # 评估与绘图
 # ==========================
-def evaluate(model, test_in, true_bp, is_ct=False):
-    if is_ct:
-        inputs = [test_in[0], test_in[0], test_in[1], test_in[2], test_in[3]]
-        pred = model.predict(inputs, verbose=0)[0]
-    else:
-        pred = model.predict(test_in, verbose=0)
-        if isinstance(pred, list): pred = pred[0]
+def evaluate(model, data_dict, model_type='PINN'):
+    # 1. 组装输入
+    inputs = prepare_model_inputs(data_dict, model_type)
+
+    # 2. 预测
+    # verbose=0 防止刷屏
+    pred = model.predict(inputs, verbose=0)
+
+    # 3. 处理输出
+    # PINNfreqCT 可能返回 list (含 loss components)，PINN 返回 Tensor
+    if isinstance(pred, list):
+        pred = pred[0]  # 取主预测值 (BP)
 
     pred_val = pipeline.scaler_out.inverse_transform(pred).flatten()
-    rmse = np.sqrt(np.mean((true_bp - pred_val) ** 2))
-    return pred_val, rmse
+    return pred_val
 
-def make_plot(true, p1, p2, title, r1, r2):
-    p = figure(width=900, height=400, title=f"{title} | RMSE: PINN={r1:.1f}, CT={r2:.1f}",
-                   x_axis_label='Heart Beat Index', y_axis_label='SBP (mmHg)')
-    p.scatter(range(len(p1)), p1, color=palettes.Colorblind8[5], legend_label='PINNfreq', size=2)
-    p.scatter(range(len(p2)), p2, color=palettes.Colorblind8[3], legend_label='PINNfreqCT', size=2)
-    p.line(range(len(true)), true, color='black', line_dash='dashed', legend_label='True BP', line_width=2, line_alpha=1)
-    figure_settings(p)
-    return p
+def plot_analysis(true_y, pred_y, title_prefix, color):
+    # 反归一化
+    true_bp = pipeline.scaler_out.inverse_transform(true_y).flatten()
+    pred_bp = pipeline.scaler_out.inverse_transform(pred_y).flatten()
 
-# ==========================
-# 生成综合评估图表：Scatter, Bland-Altman, Time-Series
-# ==========================
-def plot_comprehensive_analysis(true_bp, pred_bp, title_prefix, color):
-
-    # 计算指标
     rmse = np.sqrt(np.mean((true_bp - pred_bp) ** 2))
     corr = np.corrcoef(true_bp, pred_bp)[0, 1]
     bias = np.mean(pred_bp - true_bp)
     std_diff = np.std(pred_bp - true_bp)
 
-        # --- 图 1: 散点回归图 (Regression Plot) ---
-        # 作用：展示预测值与真实值的相关性。越接近对角线越好。
-    p_scatter = figure(width=400, height=350, title=f"{title_prefix} | Regression (r={corr:.2f})",
-                           x_axis_label='True SBP (mmHg)', y_axis_label='Predicted SBP (mmHg)')
+    # 1. Scatter Plot
+    p1 = figure(width=400, height=350, title=f"{title_prefix} Reg (r={corr:.2f})",
+                x_axis_label='True SBP (mmHg)', y_axis_label='Pred SBP (mmHg)')
+    p1.output_backend = "svg"
+    p1.line([min(true_bp), max(true_bp)], [min(true_bp), max(true_bp)], color='black', line_dash='dashed')
+    p1.circle(true_bp, pred_bp, size=6, color=color, alpha=0.6)
+    figure_settings(p1)
 
-        # 绘制参考线 y=x (理想情况)
-    min_val = min(true_bp.min(), pred_bp.min()) - 5
-    max_val = max(true_bp.max(), pred_bp.max()) + 5
-    p_scatter.line([min_val, max_val], [min_val, max_val], line_color='black', line_dash='dashed', line_width=2,
-                       legend_label="Ideal")
+    # 2. Bland-Altman
+    avg = (true_bp + pred_bp) / 2
+    diff = pred_bp - true_bp
+    p2 = figure(width=400, height=350, title=f"B-A (Bias={bias:.2f}, RMSE={rmse:.2f})",
+                x_axis_label='Average SBP', y_axis_label='Difference')
+    p2.output_backend = "svg"
+    p2.ray(x=[min(avg)], y=[bias], length=0, angle=0, color='black', line_width=2)
+    p2.ray(x=[min(avg)], y=[bias + 1.96 * std_diff], length=0, angle=0, color='red', line_dash='dashed')
+    p2.ray(x=[min(avg)], y=[bias - 1.96 * std_diff], length=0, angle=0, color='red', line_dash='dashed')
+    p2.circle(avg, diff, size=6, color=color, alpha=0.6)
+    figure_settings(p2)
 
-        # 绘制散点
-    p_scatter.circle(true_bp, pred_bp, size=6, color=color, alpha=0.6)
-    p_scatter.legend.location = "top_left"
-    figure_settings(p_scatter)
+    # 3. Time Series
+    # p3 = figure(width=850, height=250, title=f"{title_prefix} Time Series Tracking",
+    #             x_axis_label='Heart Beat Index', y_axis_label='SBP (mmHg)')
+    # p3.output_backend = "svg"
+    # p3.line(range(len(true_bp)), true_bp, color='black', line_dash='dashed', legend_label='Reference', line_width=2)
+    # p3.scatter(range(len(pred_bp)), pred_bp, color=color, legend_label='Prediction', size=5)
+    # p3.legend.location = "top_right"
+    # figure_settings(p3)
 
-        # --- 图 2: Bland-Altman 图 ---
-        # 作用：展示系统性偏差和一致性。点应在红线范围内且Bias接近0。
-    avg_bp = (true_bp + pred_bp) / 2
-    diff_bp = pred_bp - true_bp  # Error
+    # return column(row(p1, p2), p3)
+    return row(p1, p2)
 
-        # 计算 LoA (Limits of Agreement)
-    upper_loa = bias + 1.96 * std_diff
-    lower_loa = bias - 1.96 * std_diff
 
-    p_ba = figure(width=400, height=350, title=f"Bland-Altman (Bias={bias:.2f})",
-                      x_axis_label='Average BP (mmHg)', y_axis_label='Error (Pred - True)')
+def plot_timeseries_two_models(true_y, pred_bp_1, pred_bp_2, label1, label2):
+    true_bp = pipeline.scaler_out.inverse_transform(true_y).flatten()
+    # pred 已经反归一化了
 
-        # 绘制 0 线和 Bias 线
-    p_ba.ray(x=[avg_bp.min()], y=[0], length=0, angle=0, line_color="gray", line_dash="solid")
-    p_ba.ray(x=[avg_bp.min()], y=[bias], length=0, angle=0, line_color="black", line_width=2, legend_label='Bias')
+    p = figure(width=900, height=300, title="Time Series Tracking",
+               x_axis_label="Index", y_axis_label="SBP (mmHg)")
+    p.output_backend = "svg"
 
-        # 绘制 LoA 线 (95% 置信区间)
-    p_ba.ray(x=[avg_bp.min()], y=[upper_loa], length=0, angle=0, line_color="red", line_dash="dashed",
-                 legend_label='+1.96SD')
-    p_ba.ray(x=[avg_bp.min()], y=[lower_loa], length=0, angle=0, line_color="red", line_dash="dashed")
+    x = range(len(true_bp))
+    p.line(x, true_bp, color="black", line_dash="dashed", line_width=2, legend_label="Ref")
+    p.scatter(x, pred_bp_1, size=5, color=palettes.Colorblind8[5], legend_label=label1)
+    p.scatter(x, pred_bp_2, size=5, color=palettes.Colorblind8[3], legend_label=label2)
+    p.legend.location = "top_right"
+    figure_settings(p)
+    return p
 
-        # 绘制散点
-    p_ba.circle(avg_bp, diff_bp, size=6, color=color, alpha=0.6)
-    figure_settings(p_ba)
 
-        # --- 图 3: 原始时间序列 (保留作为参考，方便看整体走势) ---
-    p_ts = figure(width=850, height=250, title=f"Time Series (RMSE={rmse:.2f})",
-                      x_axis_label='Heart Beat Index', y_axis_label='SBP (mmHg)')
-    p_ts.line(range(len(true_bp)), true_bp, color='black', line_dash='dashed', legend_label='True BP', line_width=2)
-    p_ts.scatter(range(len(pred_bp)), pred_bp, color=color, legend_label='Pred', size=4)
-    figure_settings(p_ts)
-    p_ts.x_range.range_padding = 0.05
+def run_evaluation():
+    print("\n>>> 加载模型进行评估...")
+    try:
+        model_pinn = tf.keras.models.load_model(os.path.join(MODEL_SAVE_DIR, "PINN_finetuned.h5"), compile=False)
+        model_ct = tf.keras.models.load_model(os.path.join(MODEL_SAVE_DIR, "PINNfreqCT_finetuned.h5"), compile=False)
+    except Exception as e:
+        sys.exit(f"加载微调模型失败: {e}")
 
-    # 返回布局：上面两个并排，下面一个长图
-    return column(row(p_scatter, p_ba), p_ts)
+        # --- 定义噪声等级 ---
+    # NOISE_LEVEL = 0.2
+    # print(f"Applying noise level: {NOISE_LEVEL}")
+    # 1. 复制一份数据以免污染原始数据
+    # test1_noisy = test1_in.copy()
 
+    # 2. 给时域数据加噪
+    # 注意：PINN 用的是 beat_pinn (N, T, 1)，CT 用的是 beat_raw (N, T)
+    # 我们需要在 numpy 层面加噪，然后重新封装成 Tensor
+
+    # 获取原始 numpy 数据
+    # raw_beat_1 = test1_in['beat_raw']  # (N, T)
+
+    # 加噪
+    # noisy_beat_1 = add_noise(raw_beat_1, NOISE_LEVEL).astype(np.float32)
+
+    # 更新字典
+    # test1_noisy['beat_raw'] = noisy_beat_1
+    # test1_noisy['beat_pinn'] = tf.convert_to_tensor(
+    #     noisy_beat_1[:, :, None], dtype=tf.float32
+    # )
+    # --- 实验 1: 跨时间 (Day 4) ---
+    print("Evaluating Test Set 1 (Time Generalization)...")
+    pred_pinn_t = evaluate(model_pinn, test1_in, 'PINN')
+    pred_ct_t = evaluate(model_ct, test1_in, 'PINNfreqCT')  # 自动拼接时频
+    layout_pinn_t = plot_analysis(test1_y,
+                                  tf.convert_to_tensor(pipeline.scaler_out.transform(pred_pinn_t.reshape(-1, 1))),
+                                  "PINN(Time)", palettes.Colorblind8[5])
+    layout_ct_t = plot_analysis(test1_y, tf.convert_to_tensor(pipeline.scaler_out.transform(pred_ct_t.reshape(-1, 1))),
+                                "PINNfreqCT(Time)", palettes.Colorblind8[3])
+    save_svg_and_pdf(layout_pinn_t, "Result_TimeGen_PINN")
+    save_svg_and_pdf(layout_ct_t, "Result_TimeGen_PINNfreqCT")
+
+    # 新：Time Series 两模型对比图
+    ts_t = plot_timeseries_two_models(test1_y, pred_pinn_t, pred_ct_t,
+                                      label1="PINN", label2="PINNfreqCT")
+    save_svg_and_pdf(ts_t, "TimeSeries_TimeGen_Compare")
+
+    # --- 实验 2: 跨个体 (Sub 2) ---
+
+    # # 1. 复制一份数据以免污染原始数据
+    # test2_noisy = test2_in.copy()
+    #
+    # # 2. 给时域数据加噪
+    # # 注意：PINN 用的是 beat_pinn (N, T, 1)，CT 用的是 beat_raw (N, T)
+    # # 我们需要在 numpy 层面加噪，然后重新封装成 Tensor
+    #
+    # # 获取原始 numpy 数据
+    # raw_beat_2 = test2_in['beat_raw']  # (N, T)
+    #
+    # # 加噪
+    # noisy_beat_2 = add_noise(raw_beat_2, NOISE_LEVEL).astype(np.float32)
+    #
+    # # 更新字典
+    # test2_noisy['beat_raw'] = noisy_beat_2
+    # test2_noisy['beat_pinn'] = tf.convert_to_tensor(
+    #     noisy_beat_2[:, :, None], dtype=tf.float32
+    # )
+    print("Evaluating Test Set 2 (Person Generalization)...")
+    pred_pinn_p = evaluate(model_pinn, test2_in, 'PINN')
+    pred_ct_p = evaluate(model_ct, test2_in, 'PINNfreqCT')
+
+    layout_pinn_p = plot_analysis(test2_y,
+                                  tf.convert_to_tensor(pipeline.scaler_out.transform(pred_pinn_p.reshape(-1, 1))),
+                                  "PINN(Person)", palettes.Colorblind8[5])
+    layout_ct_p = plot_analysis(test2_y, tf.convert_to_tensor(pipeline.scaler_out.transform(pred_ct_p.reshape(-1, 1))),
+                                "PINNfreqCT(Person)", palettes.Colorblind8[3])
+
+    save_svg_and_pdf(layout_pinn_p, "Result_PersonGen_PINN")
+    save_svg_and_pdf(layout_ct_p, "Result_PersonGen_PINNfreqCT")
+
+    ts_p = plot_timeseries_two_models(test2_y, pred_pinn_p, pred_ct_p, "PINN", "PINNfreqCT")
+    save_svg_and_pdf(ts_p, "TimeSeries_PersonGen_Compare")
+
+    print("\n所有评估完成，结果已保存至 fig/ 目录。")
 
 if __name__ == "__main__":
-    # run_finetuning()
-
-    # ==========================
-    # 加载已微调的 PINNfreq
-    # ==========================
-    print("\n>>> 正在加载微调后的 PINNfreq 模型...")
-    pinn_path = os.path.join(MODEL_SAVE_DIR, "PINNfreq_finetuned.h5")
-    if not os.path.exists(pinn_path):
-        sys.exit(f"错误：找不到模型文件 {pinn_path}，请先运行训练代码！")
-
-    # compile=False 表示加载时不编译优化器和损失函数，仅用于预测
-    model_pinn = tf.keras.models.load_model(pinn_path, compile=False)
-    print("PINNfreq 加载成功。")
-
-    # ==========================
-    # 加载已微调的 PINNfreqCT
-    # ==========================
-    print("\n>>> 正在加载微调后的 PINNfreqCT 模型...")
-    ct_path = os.path.join(MODEL_SAVE_DIR, "PINNfreqCT_finetuned.h5")
-    if not os.path.exists(ct_path):
-        sys.exit(f"错误：找不到模型文件 {ct_path}，请先运行训练代码！")
-
-    # 注意：PINNfreqCT 有自定义层，如果是简单预测，compile=False 通常能避开自定义 Loss 的报错
-    model_ct = tf.keras.models.load_model(ct_path, compile=False)
-    print("PINNfreqCT 加载成功。")
-    print("\n生成结果...")
-###绘制预测和真实值的曲线图
-    true1 = df_test1['sys'].values
-    p_pinn1, r_pinn1 = evaluate(model_pinn, test1_in, true1, False)
-    p_ct1, r_ct1 = evaluate(model_ct, test1_in, true1, True)
-
-    true2 = df_test2['sys'].values
-    p_pinn2, r_pinn2 = evaluate(model_pinn, test2_in, true2, False)
-    p_ct2, r_ct2 = evaluate(model_ct, test2_in, true2, True)
-    plot1 = make_plot(true1, p_pinn1, p_ct1, "Exp2: S1D4 (Fine-tuned)", r_pinn1, r_ct1)
-    plot2 = make_plot(true2, p_pinn2, p_ct2, "Exp3: S2D1 (Fine-tuned)", r_pinn2, r_ct2)
-
-    save(column(plot1, plot2), filename=os.path.join(FIG_DIR, "Finetune_Results.html"))
-    print(f"结果已保存至 {os.path.join(FIG_DIR, 'Finetune_Results.html')}")
-
-    print(">>> 正在绘制综合分析图...")
-
-    # 实验 2 可视化
-    layout_exp2_pinn = plot_comprehensive_analysis(true1, p_pinn1, "Exp2 (PINNfreq)", palettes.Colorblind8[5])
-    layout_exp2_ct = plot_comprehensive_analysis(true1, p_ct1, "Exp2 (PINNfreqCT)", palettes.Colorblind8[3])
-
-    # 实验 3 可视化
-    layout_exp3_pinn = plot_comprehensive_analysis(true2, p_pinn2, "Exp3 (PINNfreq)", palettes.Colorblind8[5])
-    layout_exp3_ct = plot_comprehensive_analysis(true2, p_ct2, "Exp3 (PINNfreqCT)", palettes.Colorblind8[3])
-
-    # 组合所有图表
-    final_layout = column(
-        figure(title="=== Exp 2: Time Generalization (S1D4) ===", height=50, width=800, toolbar_location=None),
-        layout_exp2_pinn,
-        layout_exp2_ct,
-        figure(title="=== Exp 3: Person Generalization (S2D1) ===", height=50, width=800, toolbar_location=None),
-        layout_exp3_pinn,
-        layout_exp3_ct
-    )
-
-    save_path = os.path.join(FIG_DIR, "Comprehensive_Analysis.html")
-    save(final_layout, filename=save_path)
-    print(f"综合分析报告已保存至: {save_path}")
+    run_finetuning()
+    # 2. 运行评估绘图
+    run_evaluation()

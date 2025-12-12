@@ -54,9 +54,17 @@ def create_comparison_plot(models_to_compare, filename, title):
     figure_settings(s2)
 
     # 组合并保存
-    result = row(s, s2)
-    save(result, filename=f"fig/{filename}")
-    print(f" Comparison saved to fig/{filename}")
+    # result = row(s, s2)
+    # 设置 SVG 输出
+    s.output_backend = "svg"
+    s2.output_backend = "svg"
+
+    # 保存 HTML（可选）
+    # save(result, filename=f"fig/{filename}.html")
+
+    # 保存 SVG + PDF
+    save_svg_and_pdf(s, filename)
+    # print(f" Comparison saved to fig/{filename}")
 
 
 if __name__ == '__main__':
@@ -64,7 +72,7 @@ if __name__ == '__main__':
     # model_dnn_pinn = PINN.pinn()
     # model_dnn_cnnfreq = CNNfreq.cnn_freq()
     # model_dnn_pinnfreq = PINNfreq.pinn_freq()
-    # model_dnn_pinnfreqct = PINNfreqCT.pinn_freq_ct()
+    model_dnn_pinnfreqct = PINNfreqCT.pinn_freq_ct()
 
 ##############################################################################
 # 时域模型
@@ -77,8 +85,8 @@ if __name__ == '__main__':
     CNNfreq.load_losses()
     model_dnn_pinnfreq = tf.keras.models.load_model("saved/model/PINNfreq.h5")
     PINNfreq.load_losses()
-    model_dnn_pinnfreqct = tf.keras.models.load_model("saved/model/PINNfreqCT.h5")
-    PINNfreqCT.load_losses()
+    # model_dnn_pinnfreqct = tf.keras.models.load_model("saved/model/PINNfreqCT.h5")
+    # PINNfreqCT.load_losses()
 #PINN-TCC 的增强测试输入
     inp_comb_test_w_s = PINNfreqCT.prepare_augmented_tensors(PINNfreq.test_beats, test_feat1, test_feat2, test_feat3)
 #使用索引 [0] 提取 Y^w_NN 预测值
@@ -125,3 +133,11 @@ if __name__ == '__main__':
         (model_dnn_pinnfreqct, inp_comb_test_w_s, PINNfreqCT.loss_list_hybrid, PINNfreqCT.test_loss_list_hybrid, 'PINNfreqCT', palettes.Colorblind8[3], True)
     ]
     create_comparison_plot(comparison_3, "PINNfreq_vs_PINNfreqCT.html", "对比学习性能对比")
+    # --- 目标对比 3+: PINN vs PINNfreqCT ---
+    # 目的: 对比加入对比学习机制的 PINN 模型 (PINNfreqCT) 的效果
+    # ====================================================================
+    comparison_33 = [
+        (model_dnn_pinn, inp_comb_test_t_domain, PINN.loss_list_pinn, PINN.test_loss_list_pinn, 'PINN', palettes.Colorblind8[5], False),
+        (model_dnn_pinnfreqct, inp_comb_test_w_s, PINNfreqCT.loss_list_hybrid, PINNfreqCT.test_loss_list_hybrid, 'PINNfreqCT', palettes.Colorblind8[3], True)
+    ]
+    create_comparison_plot(comparison_33, "PINN_vs_PINNfreqCT", "Performance Comparison of all module")

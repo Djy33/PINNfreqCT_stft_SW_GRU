@@ -90,7 +90,7 @@ def contrastive_loss_base(hidden1, hidden2, temperature=0.2):
 
 
 # --- 2. 时间对比损失函数 (体现时间性质) ---
-def temporal_contrastive_loss(Z_w, Z_s, temperature=0.1, anchor_time=5, future_time=20):
+def temporal_contrastive_loss(Z_w, Z_s, C_w, C_s, temperature=0.1, anchor_time=5, future_time=20):
     """
     时间对比损失 (L_TC)，使用序列特征 Z 进行跨视图的时间预测。
 
@@ -106,13 +106,13 @@ def temporal_contrastive_loss(Z_w, Z_s, temperature=0.1, anchor_time=5, future_t
 
     # 1. L_TC^S: 用强视图的过去预测弱视图的未来
     # Anchor (C_past^S) = Z_s[:, t_anchor, :] (B, D_z)
-    C_past_s = Z_s[:, anchor_idx, :]
+    C_past_s = C_s[:, anchor_idx, :]
     # Target (Z_future^W) = Z_w[:, t_future, :] (B, D_z)
     Z_future_w = Z_w[:, future_idx, :]
     L_tc_s = contrastive_loss_base(C_past_s, Z_future_w, temperature=temperature)
 
     # 2. L_TC^W: 用弱视图的过去预测强视图的未来
-    C_past_w = Z_w[:, anchor_idx, :]
+    C_past_w = C_w[:, anchor_idx, :]
     Z_future_s = Z_s[:, future_idx, :]
     L_tc_w = contrastive_loss_base(C_past_w, Z_future_s, temperature=temperature)
 

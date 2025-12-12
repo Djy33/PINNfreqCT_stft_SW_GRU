@@ -55,7 +55,7 @@ def pinn_freq_ct():
     T = train_beats.shape[1]
     F = train_beats.shape[2]
     N_EXT = 64  # CNN 提取特征数量（可调）
-    D_C = 60  # Contextual Feature C 维度（可调）
+    D_C = 64  # Contextual Feature C 维度（可调）
 
 # --- 初始化 PINN-TCC 混合模型 ---
     full_model, pred_head, encoder = model_PINN_TCC(T, F, N_EXT=N_EXT, D_C=D_C)
@@ -64,10 +64,10 @@ def pinn_freq_ct():
     ALPHA = 1.0  # L_conventional 权重
     BETA = 1.0  # L_physics 权重
     GAMMA = 1.0  # L_TC 权重
-    DELTA = 0.7  # L_CC 权重
+    DELTA = 1.0 # L_CC 权重
 
 
-    epochs = 50000
+    epochs = 5000
     for epoch in range(epochs):
     # --- 1. 准备增强输入 ---
     # 对小批量训练集 (L) 进行增强
@@ -87,12 +87,12 @@ def pinn_freq_ct():
 
         # --- B. L_TC (时间对比损失) ---
         # Z_w/Z_s 的形状为 [Batch, T', D_z]
-            L_tc = temporal_contrastive_loss(Z_w, Z_s, temperature=0.5)
+            L_tc = temporal_contrastive_loss(Z_w, Z_s,C_w, C_s, temperature=0.5)
 
         # --- C. L_CC (上下文对比损失) ---
         # 简化：对全局特征 C 进行非监督对比 (L_CC)，因为没有类别伪标签,BP是连续值，将只在y_{true}完全相同时才认为它们是正样本，过于严格
         # 真正的 L_CC 需要知道类别，并调整 contrastive_loss 中的正负样本对
-            L_cc = contextual_contrastive_loss(C_w, C_s, temperature=0.2)
+            L_cc = contextual_contrastive_loss(C_w[:, -1, :], C_s[:, -1, :],  temperature=0.2)
 
         # --- D. L_physics (物理损失) ---
         # 沿用原 PINN 逻辑，使用全集数据 inp_comb_all_aug (这里是强视图 beat_s_all)
@@ -106,10 +106,11 @@ def pinn_freq_ct():
                 feat1_inp_all = inp_comb_all_aug[2]
                 feat2_inp_all = inp_comb_all_aug[3]
                 feat3_inp_all = inp_comb_all_aug[4]
-
-                _, feat_ext_all = encoder(inp_beat_s_all)
+            # 正确：接收 3 个返回值 [Z, C_seq, feat_global]
+            # 我们只需要第三个 (全局特征) 用于预测头
+                _, _, feat_ext_all = encoder(inp_beat_s_all)
                 feat_comb_all = Concatenate()([feat1_inp_all, feat2_inp_all, feat3_inp_all, feat_ext_all])
-                _, y_nn_all = pred_head(feat_comb_all)
+                y_nn_all = pred_head(feat_comb_all)
 
         # 计算 dY_NN / dU
             dx_f1 = physics_tape.gradient(y_nn_all, feat1_inp_all)
